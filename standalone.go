@@ -28,6 +28,13 @@ func newStandaloneClient(opt *ClientOption, connFn connFn, retryer retryHandler)
 		opt:            opt,
 		retryer:        retryer,
 	}
+	if opt.SendToReplicas != nil {
+		ttl := opt.WriteTraceTTL
+		if ttl == 0 {
+			ttl = DefaultWriteTraceTTL
+		}
+		s.trace = newWriteTrace(ttl)
+	}
 	s.primary.Store(newSingleClientWithConn(p, cmds.NewBuilder(cmds.NoSlot), !opt.DisableRetry, opt.DisableCache, retryer, opt.ConnLifetime > 0))
 
 	for i := range s.replicas {
@@ -62,6 +69,7 @@ type standalone struct {
 	retryer        retryHandler
 	toReplicas     func(Completed) bool
 	nodeSelector   func(uint16, []NodeInfo) int
+	trace          *writeTrace
 	primary        atomic.Pointer[singleClient]
 	connFn         connFn
 	opt            *ClientOption
@@ -69,6 +77,36 @@ type standalone struct {
 	replicas       []*singleClient
 	nodes          []NodeInfo
 	enableRedirect bool
+}
+
+// toReplica decides whether a single command may be served by a replica. In addition to
+// the user's SendToReplicas predicate it keeps pub/sub subscriptions and reads of recently
+// written slots on the primary.
+func (s *standalone) toReplica(cmd Completed) bool {
+	if s.toReplicas == nil || cmd.NoReply() {
+		return false
+	}
+	if !s.toReplicas(cmd) {
+		return false
+	}
+	return !s.trace.recentlyWritten(cmd)
+}
+
+// allToReplica reports whether an entire batch may go to replicas. Every command must
+// agree; one command pinned to the primary keeps the whole batch on the primary. Write
+// commands are traced while scanning, and the batch node is picked from the first command's
+// slot by the caller.
+func (s *standalone) allToReplica(multi []Completed) bool {
+	if s.toReplicas == nil || len(multi) == 0 {
+		return false
+	}
+	for _, cmd := range multi {
+		s.trace.mark(cmd)
+		if !s.toReplica(cmd) {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *standalone) B() Builder {
@@ -134,7 +172,8 @@ func (s *standalone) Do(ctx context.Context, cmd Completed) (resp RedisResult) {
 	}
 
 retry:
-	if s.toReplicas != nil && s.toReplicas(cmd) {
+	s.trace.mark(cmd)
+	if s.toReplica(cmd) {
 		resp = s.pick(cmd.Slot()).Do(ctx, cmd)
 	} else {
 		resp = s.primary.Load().Do(ctx, cmd)
@@ -165,10 +204,7 @@ func (s *standalone) DoMulti(ctx context.Context, multi ...Completed) (resp []Re
 	}
 
 retry:
-	toReplica := s.toReplicas != nil
-	for i := 0; i < len(multi) && toReplica; i++ {
-		toReplica = s.toReplicas(multi[i])
-	}
+	toReplica := s.allToReplica(multi)
 	if toReplica && len(multi) > 0 {
 		resp = s.pick(multi[0].Slot()).DoMulti(ctx, multi...)
 	} else {
@@ -196,7 +232,7 @@ retry:
 }
 
 func (s *standalone) Receive(ctx context.Context, subscribe Completed, fn func(msg PubSubMessage)) error {
-	if s.toReplicas != nil && s.toReplicas(subscribe) {
+	if s.toReplica(subscribe) {
 		return s.pick(subscribe.Slot()).Receive(ctx, subscribe, fn)
 	}
 	return s.primary.Load().Receive(ctx, subscribe, fn)
@@ -266,7 +302,8 @@ retry:
 
 func (s *standalone) DoStream(ctx context.Context, cmd Completed) RedisResultStream {
 	var stream RedisResultStream
-	if s.toReplicas != nil && s.toReplicas(cmd) {
+	s.trace.mark(cmd)
+	if s.toReplica(cmd) {
 		stream = s.pick(cmd.Slot()).DoStream(ctx, cmd)
 	} else {
 		stream = s.primary.Load().DoStream(ctx, cmd)
@@ -276,10 +313,7 @@ func (s *standalone) DoStream(ctx context.Context, cmd Completed) RedisResultStr
 
 func (s *standalone) DoMultiStream(ctx context.Context, multi ...Completed) MultiRedisResultStream {
 	var stream MultiRedisResultStream
-	toReplica := s.toReplicas != nil
-	for i := 0; i < len(multi) && toReplica; i++ {
-		toReplica = s.toReplicas(multi[i])
-	}
+	toReplica := s.allToReplica(multi)
 	if toReplica && len(multi) > 0 {
 		stream = s.pick(multi[0].Slot()).DoMultiStream(ctx, multi...)
 	} else {

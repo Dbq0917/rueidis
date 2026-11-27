@@ -411,7 +411,9 @@ func (c *sentinelClient) pick(cmd Completed) (cc conn) {
 	case c.replica:
 		cc = c.rConn.Load().(conn)
 	case c.mOpt.SendToReplicas != nil:
-		if c.mOpt.SendToReplicas(cmd) {
+		// Pub/Sub subscriptions must stay on the primary: a replica may not relay every
+		// message, so routing a read-only SUBSCRIBE family command to it risks lost messages.
+		if !cmd.NoReply() && c.mOpt.SendToReplicas(cmd) {
 			cc = c.rConn.Load().(conn)
 		} else {
 			cc = c.mConn.Load().(conn)

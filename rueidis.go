@@ -119,6 +119,16 @@ type ClientOption struct {
 	// NOTE: This function can't be used with the ReplicaOnly option.
 	SendToReplicas func(cmd Completed) bool
 
+	// WriteTraceTTL keeps a read on the primary for the given duration after a write was
+	// sent to the same key slot. This prevents reading stale data from a replica that has
+	// not applied the write yet when SendToReplicas would otherwise route the read to a
+	// replica. The predicate only sees one command at a time and cannot observe replica
+	// lag, so the client records recent writes on its own and pins affected reads to the
+	// primary until the trace expires.
+	// It is only used together with SendToReplicas and defaults to DefaultWriteTraceTTL.
+	// Set it to a negative value to disable the write trace entirely.
+	WriteTraceTTL time.Duration
+
 	// AuthCredentialsFn allows for setting the AUTH username and password dynamically on each connection attempt to
 	// support rotating credentials
 	AuthCredentialsFn func(AuthCredentialsContext) (AuthCredentials, error)
@@ -364,6 +374,11 @@ type NodeInfo struct {
 	conn conn
 	Addr string
 	AZ   string
+	// ReplicationOffset is the node's replication offset reported by CLUSTER SHARDS.
+	// A primary's offset minus a replica's offset approximates how far (in replication
+	// stream bytes) the replica lags behind. It is zero when the offset is unavailable,
+	// for example when the topology is discovered through CLUSTER SLOTS.
+	ReplicationOffset int64
 }
 
 // ReplicaInfo is the information of a replica node in a redis cluster.

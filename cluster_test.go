@@ -3413,6 +3413,10 @@ func TestClusterClient_SendReadOperationToReplicaNodesWriteOperationToPrimaryNod
 		DoMultiFn: func(multi ...Completed) *redisresults {
 			resps := make([]RedisResult, len(multi))
 			for i, cmd := range multi {
+				if strings.HasPrefix(strings.Join(cmd.Commands(), " "), "GET ") {
+					resps[i] = NewResult(strmsg('+', strings.Join(cmd.Commands(), " ")), nil)
+					continue
+				}
 				if strings.HasPrefix(strings.Join(cmd.Commands(), " "), "SET K1") {
 					resps[i] = NewResult(strmsg('+', strings.Join(cmd.Commands(), " ")), nil)
 					continue
@@ -3433,6 +3437,13 @@ func TestClusterClient_SendReadOperationToReplicaNodesWriteOperationToPrimaryNod
 				return &redisresults{
 					s: []RedisResult{},
 				}
+			}
+			return &redisresults{s: resps}
+		},
+		DoMultiCacheFn: func(multi ...CacheableTTL) *redisresults {
+			resps := make([]RedisResult, len(multi))
+			for i, cmd := range multi {
+				resps[i] = NewResult(strmsg('+', strings.Join(cmd.Cmd.Commands(), " ")), nil)
 			}
 			return &redisresults{s: resps}
 		},
@@ -6288,6 +6299,17 @@ func TestClusterShardsParsing(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("replication offset", func(t *testing.T) {
+		result := parseShards(shardsRespTls.val, "127.0.0.1:5", true)
+		for _, val := range result {
+			for _, node := range val.nodes {
+				if node.ReplicationOffset != 72156 {
+					t.Fatalf("unexpected replication offset for %s: %d", node.Addr, node.ReplicationOffset)
+				}
+			}
+		}
+	})
 }
 
 // https://github.com/redis/rueidis/issues/543
@@ -6318,11 +6340,11 @@ func TestGetClusterSlotsPreferShards(t *testing.T) {
 		wantCmd      string
 		wantShards   bool
 	}{
-		{version: 8, preferShards: false, wantCmd: "CLUSTER SHARDS", wantShards: true},  // >= 8 always shards
-		{version: 7, preferShards: false, wantCmd: "CLUSTER SLOTS", wantShards: false},  // default keeps 7.x on slots
-		{version: 7, preferShards: true, wantCmd: "CLUSTER SHARDS", wantShards: true},   // opt-in enables shards on 7
-		{version: 6, preferShards: true, wantCmd: "CLUSTER SLOTS", wantShards: false},   // floor: no shards below 7
-		{version: 5, preferShards: true, wantCmd: "CLUSTER SLOTS", wantShards: false},   // RESP2 fallback stays slots
+		{version: 8, preferShards: false, wantCmd: "CLUSTER SHARDS", wantShards: true}, // >= 8 always shards
+		{version: 7, preferShards: false, wantCmd: "CLUSTER SLOTS", wantShards: false}, // default keeps 7.x on slots
+		{version: 7, preferShards: true, wantCmd: "CLUSTER SHARDS", wantShards: true},  // opt-in enables shards on 7
+		{version: 6, preferShards: true, wantCmd: "CLUSTER SLOTS", wantShards: false},  // floor: no shards below 7
+		{version: 5, preferShards: true, wantCmd: "CLUSTER SLOTS", wantShards: false},  // RESP2 fallback stays slots
 	} {
 		t.Run(fmt.Sprintf("v%d_prefer%v", tc.version, tc.preferShards), func(t *testing.T) {
 			var got string
@@ -7866,6 +7888,10 @@ func TestClusterClient_SendReadOperationToReplicaNodeWriteOperationToPrimaryNode
 		DoMultiFn: func(multi ...Completed) *redisresults {
 			resps := make([]RedisResult, len(multi))
 			for i, cmd := range multi {
+				if strings.HasPrefix(strings.Join(cmd.Commands(), " "), "GET ") {
+					resps[i] = NewResult(strmsg('+', strings.Join(cmd.Commands(), " ")), nil)
+					continue
+				}
 				if strings.HasPrefix(strings.Join(cmd.Commands(), " "), "SET K1") {
 					resps[i] = NewResult(strmsg('+', strings.Join(cmd.Commands(), " ")), nil)
 					continue
@@ -7886,6 +7912,13 @@ func TestClusterClient_SendReadOperationToReplicaNodeWriteOperationToPrimaryNode
 				return &redisresults{
 					s: []RedisResult{},
 				}
+			}
+			return &redisresults{s: resps}
+		},
+		DoMultiCacheFn: func(multi ...CacheableTTL) *redisresults {
+			resps := make([]RedisResult, len(multi))
+			for i, cmd := range multi {
+				resps[i] = NewResult(strmsg('+', strings.Join(cmd.Cmd.Commands(), " ")), nil)
 			}
 			return &redisresults{s: resps}
 		},
@@ -10569,6 +10602,10 @@ func TestClusterClient_ReadNodeSelector_SendReadOperationToReplicaNodeWriteOpera
 		DoMultiFn: func(multi ...Completed) *redisresults {
 			resps := make([]RedisResult, len(multi))
 			for i, cmd := range multi {
+				if strings.HasPrefix(strings.Join(cmd.Commands(), " "), "GET ") {
+					resps[i] = NewResult(strmsg('+', strings.Join(cmd.Commands(), " ")), nil)
+					continue
+				}
 				if strings.HasPrefix(strings.Join(cmd.Commands(), " "), "SET K1") {
 					resps[i] = NewResult(strmsg('+', strings.Join(cmd.Commands(), " ")), nil)
 					continue
@@ -10589,6 +10626,13 @@ func TestClusterClient_ReadNodeSelector_SendReadOperationToReplicaNodeWriteOpera
 				return &redisresults{
 					s: []RedisResult{},
 				}
+			}
+			return &redisresults{s: resps}
+		},
+		DoMultiCacheFn: func(multi ...CacheableTTL) *redisresults {
+			resps := make([]RedisResult, len(multi))
+			for i, cmd := range multi {
+				resps[i] = NewResult(strmsg('+', strings.Join(cmd.Cmd.Commands(), " ")), nil)
 			}
 			return &redisresults{s: resps}
 		},
@@ -12580,5 +12624,128 @@ func TestClusterClientSendToReplicasConnsSurviveFailover(t *testing.T) {
 	}
 	if !readonly[redirect] {
 		t.Fatal("a conn dialed by redirectOrNew should be dialed with READONLY")
+	}
+}
+
+// TestClusterClientWriteTraceKeepsImmediateReadOnPrimary verifies that, with read splitting
+// enabled, a read issued right after a write to the same slot is kept on the primary node
+// instead of being routed to a potentially stale replica.
+func TestClusterClientWriteTraceKeepsImmediateReadOnPrimary(t *testing.T) {
+	defer ShouldNotLeak(SetupLeakDetection())
+
+	var primaryReads, primaryWrites, replicaReads int64
+	primaryNodeConn := &mockConn{
+		DoOverride: map[string]func(cmd Completed) RedisResult{
+			"CLUSTER SLOTS": func(cmd Completed) RedisResult { return slotsMultiResp },
+			"GET K{a}": func(cmd Completed) RedisResult {
+				atomic.AddInt64(&primaryReads, 1)
+				return NewResult(strmsg('+', "PRIMARY"), nil)
+			},
+			"SET K{a} V": func(cmd Completed) RedisResult {
+				atomic.AddInt64(&primaryWrites, 1)
+				return NewResult(strmsg('+', "OK"), nil)
+			},
+		},
+	}
+	replicaNodeConn := &mockConn{
+		DoOverride: map[string]func(cmd Completed) RedisResult{
+			"GET K{a}": func(cmd Completed) RedisResult {
+				atomic.AddInt64(&replicaReads, 1)
+				return NewResult(strmsg('+', "REPLICA"), nil)
+			},
+		},
+	}
+
+	client, err := newClusterClient(
+		&ClientOption{
+			InitAddress: []string{"127.0.0.1:0"},
+			SendToReplicas: func(cmd Completed) bool {
+				return cmd.IsReadOnly()
+			},
+		},
+		func(dst string, opt *ClientOption) conn {
+			if dst == "127.0.0.1:0" || dst == "127.0.2.1:0" { // primary nodes
+				return primaryNodeConn
+			}
+			return replicaNodeConn
+		},
+		newRetryer(defaultRetryDelayFn),
+	)
+	if err != nil {
+		t.Fatalf("unexpected err %v", err)
+	}
+	defer client.Close()
+
+	ctx := context.Background()
+
+	// The first read goes to the replica because nothing has been written yet.
+	if v, err := client.Do(ctx, client.B().Get().Key("K{a}").Build()).ToString(); err != nil || v != "REPLICA" {
+		t.Fatalf("cold read expected REPLICA, got %v %v", v, err)
+	}
+
+	// A write always lands on the primary and records a write trace for the slot.
+	if err := client.Do(ctx, client.B().Set().Key("K{a}").Value("V").Build()).Error(); err != nil {
+		t.Fatalf("unexpected write err %v", err)
+	}
+
+	// Reading the just-written slot immediately must stay on the primary.
+	if v, err := client.Do(ctx, client.B().Get().Key("K{a}").Build()).ToString(); err != nil || v != "PRIMARY" {
+		t.Fatalf("read-after-write expected PRIMARY, got %v %v", v, err)
+	}
+
+	if got := atomic.LoadInt64(&replicaReads); got != 1 {
+		t.Fatalf("expected exactly 1 replica read, got %d", got)
+	}
+	if got := atomic.LoadInt64(&primaryReads); got != 1 {
+		t.Fatalf("expected exactly 1 primary read (the traced one), got %d", got)
+	}
+	if got := atomic.LoadInt64(&primaryWrites); got != 1 {
+		t.Fatalf("expected exactly 1 primary write, got %d", got)
+	}
+}
+
+// TestClusterClientSubscriptionAlwaysOnPrimary ensures pub/sub subscriptions are never sent
+// to a replica even when the predicate treats the read-only SUBSCRIBE command as a read.
+func TestClusterClientSubscriptionAlwaysOnPrimary(t *testing.T) {
+	defer ShouldNotLeak(SetupLeakDetection())
+
+	primaryNodeConn := &mockConn{
+		DoOverride: map[string]func(cmd Completed) RedisResult{
+			"CLUSTER SLOTS": func(cmd Completed) RedisResult { return slotsMultiResp },
+		},
+		ReceiveFn: func(ctx context.Context, subscribe Completed, fn func(message PubSubMessage)) error {
+			return errors.New("primary")
+		},
+	}
+	replicaNodeConn := &mockConn{
+		ReceiveFn: func(ctx context.Context, subscribe Completed, fn func(message PubSubMessage)) error {
+			return errors.New("replica")
+		},
+	}
+
+	client, err := newClusterClient(
+		&ClientOption{
+			InitAddress: []string{"127.0.0.1:0"},
+			SendToReplicas: func(cmd Completed) bool {
+				return true
+			},
+			DisableRetry: true,
+		},
+		func(dst string, opt *ClientOption) conn {
+			if dst == "127.0.0.1:0" || dst == "127.0.2.1:0" { // primary nodes
+				return primaryNodeConn
+			}
+			return replicaNodeConn
+		},
+		newRetryer(defaultRetryDelayFn),
+	)
+	if err != nil {
+		t.Fatalf("unexpected err %v", err)
+	}
+	defer client.Close()
+
+	err = client.Receive(context.Background(), client.B().Subscribe().Channel("ch").Build(), func(msg PubSubMessage) {})
+	if err == nil || err.Error() != "primary" {
+		t.Fatalf("subscription must stay on the primary, got %v", err)
 	}
 }

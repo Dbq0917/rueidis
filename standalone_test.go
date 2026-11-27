@@ -132,16 +132,22 @@ func TestNewStandaloneClientDelegation(t *testing.T) {
 	defer c.Close()
 
 	ctx := context.Background()
-	if err := c.Do(ctx, c.B().Get().Key("k").Build()).Error(); err == nil || err.Error() != "replica" {
+	// A read of a key that was never written is served by a replica.
+	if err := c.Do(ctx, c.B().Get().Key("ro").Build()).Error(); err == nil || err.Error() != "replica" {
 		t.Fatalf("unexpected err %v", err)
 	}
 	if err := c.Do(ctx, c.B().Set().Key("k").Value("v").Build()).Error(); err == nil || err.Error() != "primary" {
 		t.Fatalf("unexpected err %v", err)
 	}
+	// A read immediately following a write to the same key stays on the primary while the
+	// write trace is active, so it cannot observe a stale value on the replica.
+	if err := c.Do(ctx, c.B().Get().Key("k").Build()).Error(); err == nil || err.Error() != "primary" {
+		t.Fatalf("unexpected err %v", err)
+	}
 	if err := c.DoCache(ctx, c.B().Get().Key("k").Cache(), time.Second).Error(); err == nil || err.Error() != "primary" {
 		t.Fatalf("unexpected err %v", err)
 	}
-	if err := c.DoMulti(ctx, c.B().Get().Key("k").Build())[0].Error(); err == nil || err.Error() != "replica" {
+	if err := c.DoMulti(ctx, c.B().Get().Key("ro-multi").Build())[0].Error(); err == nil || err.Error() != "replica" {
 		t.Fatalf("unexpected err %v", err)
 	}
 	if err := c.DoMulti(ctx, c.B().Set().Key("k").Value("v").Build())[0].Error(); err == nil || err.Error() != "primary" {
@@ -150,11 +156,11 @@ func TestNewStandaloneClientDelegation(t *testing.T) {
 	if err := c.DoMultiCache(ctx, CT(c.B().Get().Key("k").Cache(), time.Second))[0].Error(); err == nil || err.Error() != "primary" {
 		t.Fatalf("unexpected err %v", err)
 	}
-	stream := c.DoStream(ctx, c.B().Get().Key("k").Build())
+	stream := c.DoStream(ctx, c.B().Get().Key("ro-stream").Build())
 	if err := stream.Error(); err == nil || err.Error() != "replica" {
 		t.Fatalf("unexpected err %v", err)
 	}
-	multiStream := c.DoMultiStream(ctx, c.B().Get().Key("k").Build())
+	multiStream := c.DoMultiStream(ctx, c.B().Get().Key("ro-multistream").Build())
 	if err := multiStream.Error(); err == nil || err.Error() != "replica" {
 		t.Fatalf("unexpected err %v", err)
 	}
@@ -166,7 +172,9 @@ func TestNewStandaloneClientDelegation(t *testing.T) {
 	if err := multiStream.Error(); err == nil || err.Error() != "primary" {
 		t.Fatalf("unexpected err %v", err)
 	}
-	if err := c.Receive(ctx, c.B().Subscribe().Channel("ch").Build(), func(msg PubSubMessage) {}); err == nil || err.Error() != "replica" {
+	// Subscriptions must always stay on the primary, even though SUBSCRIBE is read-only,
+	// because a replica may not relay every pub/sub message.
+	if err := c.Receive(ctx, c.B().Subscribe().Channel("ch").Build(), func(msg PubSubMessage) {}); err == nil || err.Error() != "primary" {
 		t.Fatalf("unexpected err %v", err)
 	}
 	if err := c.Receive(ctx, c.B().Unsubscribe().Channel("ch").Build(), func(msg PubSubMessage) {}); err == nil || err.Error() != "primary" {
@@ -1080,7 +1088,7 @@ func TestStandaloneClientConnLifetime(t *testing.T) {
 				Standalone: StandaloneOption{
 					ReplicaAddress: []string{"replica"},
 				},
-				ConnLifetime: 5 * time.Second,
+				ConnLifetime:   5 * time.Second,
 				SendToReplicas: func(cmd Completed) bool { return cmd.IsReadOnly() },
 			},
 			func(dst string, opt *ClientOption) conn {
@@ -1209,7 +1217,7 @@ func TestStandaloneClientConnLifetime(t *testing.T) {
 
 		client, err := newStandaloneClient(
 			&ClientOption{
-				InitAddress: []string{"primary"},
+				InitAddress:  []string{"primary"},
 				ConnLifetime: 5 * time.Second,
 			},
 			func(dst string, opt *ClientOption) conn {
@@ -1239,4 +1247,177 @@ func TestStandaloneClientConnLifetime(t *testing.T) {
 			t.Fatalf("expected 2 attempts (1 errConnExpired + 1 retry), got %d", attempts)
 		}
 	})
+}
+
+// TestStandaloneWriteTraceKeepsImmediateReadOnPrimary injects one primary and one replica
+// fake connection and asserts that a read immediately following a write to the same key is
+// served by the primary instead of a possibly stale replica.
+func TestStandaloneWriteTraceKeepsImmediateReadOnPrimary(t *testing.T) {
+	defer ShouldNotLeak(SetupLeakDetection())
+
+	var primaryWrites, replicaReads, primaryReads int64
+	primary := &mockConn{
+		AddrFn: func() string { return "primary" },
+		DoFn: func(cmd Completed) RedisResult {
+			if cmd.IsReadOnly() {
+				atomic.AddInt64(&primaryReads, 1)
+			} else {
+				atomic.AddInt64(&primaryWrites, 1)
+			}
+			return NewResult(strmsg('+', "PRIMARY"), nil)
+		},
+		AcquireFn: func() wire { return &mockWire{} },
+	}
+	replica := &mockConn{
+		AddrFn: func() string { return "replica" },
+		DoFn: func(cmd Completed) RedisResult {
+			atomic.AddInt64(&replicaReads, 1)
+			return NewResult(strmsg('+', "REPLICA"), nil)
+		},
+	}
+
+	client, err := newStandaloneClient(&ClientOption{
+		InitAddress: []string{"primary"},
+		Standalone: StandaloneOption{
+			ReplicaAddress: []string{"replica"},
+		},
+		SendToReplicas: func(cmd Completed) bool {
+			return cmd.IsReadOnly()
+		},
+		DisableRetry: true,
+	}, func(dst string, opt *ClientOption) conn {
+		if dst == "primary" {
+			return primary
+		}
+		return replica
+	}, newRetryer(defaultRetryDelayFn))
+	if err != nil {
+		t.Fatalf("unexpected err %v", err)
+	}
+	defer client.Close()
+
+	ctx := context.Background()
+
+	// A cold read of an untouched key goes to the replica.
+	if v, err := client.Do(ctx, client.B().Get().Key("cold").Build()).ToString(); err != nil || v != "REPLICA" {
+		t.Fatalf("cold read expected REPLICA, got %v %v", v, err)
+	}
+
+	// A write goes to the primary and leaves a trace for its key slot.
+	if v, err := client.Do(ctx, client.B().Set().Key("hot").Value("v").Build()).ToString(); err != nil || v != "PRIMARY" {
+		t.Fatalf("write expected PRIMARY, got %v %v", v, err)
+	}
+
+	// The immediate read of the just-written key must stay on the primary.
+	if v, err := client.Do(ctx, client.B().Get().Key("hot").Build()).ToString(); err != nil || v != "PRIMARY" {
+		t.Fatalf("read-after-write expected PRIMARY, got %v %v", v, err)
+	}
+
+	// A different, untouched key still reads from the replica.
+	if v, err := client.Do(ctx, client.B().Get().Key("other").Build()).ToString(); err != nil || v != "REPLICA" {
+		t.Fatalf("unrelated read expected REPLICA, got %v %v", v, err)
+	}
+
+	if got := atomic.LoadInt64(&primaryWrites); got != 1 {
+		t.Fatalf("expected 1 primary write, got %d", got)
+	}
+	if got := atomic.LoadInt64(&replicaReads); got != 2 {
+		t.Fatalf("expected 2 replica reads, got %d", got)
+	}
+	if got := atomic.LoadInt64(&primaryReads); got != 1 {
+		t.Fatalf("expected 1 primary read (the traced one), got %d", got)
+	}
+}
+
+// TestStandaloneWriteTraceExpires verifies that once the trace TTL elapses, reads of a
+// previously written key go back to replicas.
+func TestStandaloneWriteTraceExpires(t *testing.T) {
+	defer ShouldNotLeak(SetupLeakDetection())
+
+	primary := &mockConn{
+		AddrFn:    func() string { return "primary" },
+		DoFn:      func(cmd Completed) RedisResult { return NewResult(strmsg('+', "PRIMARY"), nil) },
+		AcquireFn: func() wire { return &mockWire{} },
+	}
+	replica := &mockConn{
+		AddrFn: func() string { return "replica" },
+		DoFn:   func(cmd Completed) RedisResult { return NewResult(strmsg('+', "REPLICA"), nil) },
+	}
+
+	client, err := newStandaloneClient(&ClientOption{
+		InitAddress: []string{"primary"},
+		Standalone: StandaloneOption{
+			ReplicaAddress: []string{"replica"},
+		},
+		SendToReplicas: func(cmd Completed) bool { return cmd.IsReadOnly() },
+		WriteTraceTTL:  20 * time.Millisecond,
+		DisableRetry:   true,
+	}, func(dst string, opt *ClientOption) conn {
+		if dst == "primary" {
+			return primary
+		}
+		return replica
+	}, newRetryer(defaultRetryDelayFn))
+	if err != nil {
+		t.Fatalf("unexpected err %v", err)
+	}
+	defer client.Close()
+
+	ctx := context.Background()
+	if _, err := client.Do(ctx, client.B().Set().Key("k").Value("v").Build()).ToString(); err != nil {
+		t.Fatalf("unexpected write err %v", err)
+	}
+	if v, err := client.Do(ctx, client.B().Get().Key("k").Build()).ToString(); err != nil || v != "PRIMARY" {
+		t.Fatalf("immediate read expected PRIMARY, got %v %v", v, err)
+	}
+
+	time.Sleep(40 * time.Millisecond)
+
+	if v, err := client.Do(ctx, client.B().Get().Key("k").Build()).ToString(); err != nil || v != "REPLICA" {
+		t.Fatalf("read after TTL expected REPLICA, got %v %v", v, err)
+	}
+}
+
+// TestStandaloneSubscriptionAlwaysOnPrimary ensures pub/sub subscriptions are never routed
+// to a replica even though the predicate classifies SUBSCRIBE as read-only.
+func TestStandaloneSubscriptionAlwaysOnPrimary(t *testing.T) {
+	defer ShouldNotLeak(SetupLeakDetection())
+
+	primary := &mockConn{
+		AddrFn: func() string { return "primary" },
+		ReceiveFn: func(ctx context.Context, subscribe Completed, fn func(message PubSubMessage)) error {
+			return errors.New("primary")
+		},
+		AcquireFn: func() wire { return &mockWire{} },
+	}
+	replica := &mockConn{
+		AddrFn: func() string { return "replica" },
+		ReceiveFn: func(ctx context.Context, subscribe Completed, fn func(message PubSubMessage)) error {
+			return errors.New("replica")
+		},
+	}
+
+	client, err := newStandaloneClient(&ClientOption{
+		InitAddress: []string{"primary"},
+		Standalone: StandaloneOption{
+			ReplicaAddress: []string{"replica"},
+		},
+		// Deliberately send every read-only command, including SUBSCRIBE, to replicas.
+		SendToReplicas: func(cmd Completed) bool { return true },
+		DisableRetry:   true,
+	}, func(dst string, opt *ClientOption) conn {
+		if dst == "primary" {
+			return primary
+		}
+		return replica
+	}, newRetryer(defaultRetryDelayFn))
+	if err != nil {
+		t.Fatalf("unexpected err %v", err)
+	}
+	defer client.Close()
+
+	err = client.Receive(context.Background(), client.B().Subscribe().Channel("ch").Build(), func(msg PubSubMessage) {})
+	if err == nil || err.Error() != "primary" {
+		t.Fatalf("subscription must stay on the primary, got %v", err)
+	}
 }

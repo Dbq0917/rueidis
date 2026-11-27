@@ -28,6 +28,7 @@ type clusterClient struct {
 	wslots       [16384]conn
 	retryHandler retryHandler
 	opt          *ClientOption
+	trace        *writeTrace
 	conns        map[string]connrole
 	connFn       connFn
 	stopCh       chan struct{}
@@ -80,6 +81,14 @@ func newClusterClient(opt *ClientOption, connFn connFn, retryer retryHandler) (*
 	}
 	if opt.SendToReplicas != nil && opt.ReplicaSelector == nil && opt.ReadNodeSelector == nil {
 		opt.ReplicaSelector = replicaOnlySelector
+	}
+
+	if opt.SendToReplicas != nil {
+		ttl := opt.WriteTraceTTL
+		if ttl == 0 {
+			ttl = DefaultWriteTraceTTL
+		}
+		client.trace = newWriteTrace(ttl)
 	}
 
 	if opt.SendToReplicas != nil {
@@ -547,10 +556,12 @@ func parseShards(shards RedisMessage, defaultAddr string, tls bool) map[string]g
 			}
 			dictEndpoint := dict["endpoint"]
 			if dst := parseEndpoint(defaultAddr, dictEndpoint.string(), port); dst != "" {
+				offsetMsg := dict["replication-offset"]
+				offset, _ := offsetMsg.AsInt64()
 				if dictRole := dict["role"]; dictRole.string() == "master" {
 					m = len(g.nodes)
 				}
-				g.nodes = append(g.nodes, NodeInfo{Addr: dst})
+				g.nodes = append(g.nodes, NodeInfo{Addr: dst, ReplicationOffset: offset})
 			}
 		}
 		if m >= 0 {
@@ -660,6 +671,7 @@ func (c *clusterClient) do(ctx context.Context, cmd Completed) (resp RedisResult
 	attempts := 1
 	redirects := 0
 retry:
+	c.recordWrite(cmd)
 	cc, err := c.pick(ctx, cmd.Slot(), c.toReplica(cmd))
 	if err != nil {
 		return NewErrorResult(err)
@@ -712,8 +724,58 @@ process:
 }
 
 func (c *clusterClient) toReplica(cmd Completed) bool {
-	if c.opt.SendToReplicas != nil {
-		return c.opt.SendToReplicas(cmd)
+	if c.opt.SendToReplicas == nil {
+		return false
+	}
+	// Pub/Sub subscriptions must always terminate on the primary. A replica only relays a
+	// subset of pub/sub traffic, so routing SUBSCRIBE/PSUBSCRIBE/SSUBSCRIBE (all marked as
+	// read-only) to it can silently drop messages.
+	if cmd.NoReply() {
+		return false
+	}
+	if !c.opt.SendToReplicas(cmd) {
+		return false
+	}
+	// A write leaves a trace so that reads of the same slot immediately afterwards stay on
+	// the primary until the replicas have had time to catch up.
+	if c.trace.recentlyWritten(cmd) {
+		return false
+	}
+	return true
+}
+
+// recordWrite traces the slots of write commands before they are sent to the primary.
+// Read-only commands (including subscriptions) do not produce a trace.
+func (c *clusterClient) recordWrite(cmd Completed) {
+	c.trace.mark(cmd)
+}
+
+// allToReplica decides whether an entire batch may go to replicas. Every command must
+// agree, mirroring the all-or-nothing rule used by the single/sentinel clients; a single
+// command that must stay on the primary keeps the whole batch on the primary. While
+// scanning, write commands are traced. The batch is then picked using the first command's
+// slot, so a stricter predicate here is what makes that node selection meaningful.
+func (c *clusterClient) allToReplica(multi []Completed) bool {
+	if c.opt.SendToReplicas == nil || len(multi) == 0 {
+		return false
+	}
+	for _, cmd := range multi {
+		c.recordWrite(cmd)
+		if !c.toReplica(cmd) {
+			return false
+		}
+	}
+	return true
+}
+
+// recentlyWrittenCache reports whether any cacheable command reads a slot whose recent
+// write trace is still active, in which case the whole cache batch must stay on the
+// primary to avoid serving stale data.
+func (c *clusterClient) recentlyWrittenCache(multi []CacheableTTL) bool {
+	for _, ct := range multi {
+		if c.trace.recentlyWritten(Completed(ct.Cmd)) {
+			return true
+		}
 	}
 	return false
 }
@@ -733,14 +795,14 @@ func (c *clusterClient) _pickMulti(multi []Completed) (retries *connretry, init 
 
 	count := conncountp.Get(len(c.conns), len(c.conns))
 
-	if !init && c.rslots != nil && c.opt.SendToReplicas != nil {
+	if !init && c.rslots != nil && c.allToReplica(multi) {
 		var bm bitmap
 		itor := make(map[int]int)
 		bm.Init(len(multi))
 		for i, cmd := range multi {
 			var cc conn
 			slot := cmd.Slot()
-			if c.opt.SendToReplicas(cmd) {
+			if c.toReplica(cmd) {
 				if nodes := c.rslots[slot]; len(nodes) > 0 {
 					bm.Set(i)
 					rIndex := 0
@@ -1344,7 +1406,7 @@ func (c *clusterClient) _pickMultiCache(multi []CacheableTTL) *connretrycache {
 	defer c.mu.RUnlock()
 
 	count := conncountp.Get(len(c.conns), len(c.conns))
-	if c.opt.SendToReplicas == nil || c.rslots == nil {
+	if c.opt.SendToReplicas == nil || c.rslots == nil || c.recentlyWrittenCache(multi) {
 		for _, cmd := range multi {
 			p := c.wslots[cmd.Cmd.Slot()]
 			if p == nil {
@@ -1378,7 +1440,7 @@ func (c *clusterClient) _pickMultiCache(multi []CacheableTTL) *connretrycache {
 		for i, cmd := range multi {
 			var p conn
 			slot := cmd.Cmd.Slot()
-			if c.opt.SendToReplicas(Completed(cmd.Cmd)) {
+			if c.toReplica(Completed(cmd.Cmd)) {
 				if nodes := c.rslots[slot]; len(nodes) > 0 {
 					rIndex := 0
 					if c.opt.ReadNodeSelector != nil {
@@ -1625,7 +1687,10 @@ retry:
 func (c *clusterClient) Receive(ctx context.Context, subscribe Completed, fn func(msg PubSubMessage)) (err error) {
 	attempts := 1
 retry:
-	cc, err := c.pick(ctx, subscribe.Slot(), c.toReplica(subscribe))
+	// Subscriptions always run on the primary: a replica may not relay every pub/sub
+	// message. Their slot is InitSlot, whose generic pick would otherwise choose an
+	// arbitrary node and ignore the read/write decision, so pin the slot explicitly.
+	cc, err := c.pick(ctx, subscribe.Slot()&slotMask, false)
 	if err != nil {
 		goto ret
 	}
@@ -1648,6 +1713,7 @@ ret:
 }
 
 func (c *clusterClient) DoStream(ctx context.Context, cmd Completed) RedisResultStream {
+	c.recordWrite(cmd)
 	cc, err := c.pick(ctx, cmd.Slot(), c.toReplica(cmd))
 	if err != nil {
 		return NewErrorResultStream(err)
@@ -1662,7 +1728,10 @@ func (c *clusterClient) DoMultiStream(ctx context.Context, multi ...Completed) M
 		return NewErrorResultStream(io.EOF)
 	}
 	slot := multi[0].Slot()
-	repl := c.toReplica(multi[0])
+	for _, cmd := range multi {
+		c.recordWrite(cmd)
+	}
+	repl := c.allToReplica(multi)
 	for i := 1; i < len(multi); i++ {
 		if s := multi[i].Slot(); s != cmds.InitSlot {
 			if slot == cmds.InitSlot {
@@ -1671,7 +1740,6 @@ func (c *clusterClient) DoMultiStream(ctx context.Context, multi ...Completed) M
 				panic("DoMultiStream across multiple slots is not supported")
 			}
 		}
-		repl = repl && c.toReplica(multi[i])
 	}
 	cc, err := c.pick(ctx, slot, repl)
 	if err != nil {
