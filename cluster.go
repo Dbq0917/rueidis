@@ -1662,15 +1662,21 @@ func (c *clusterClient) DoMultiStream(ctx context.Context, multi ...Completed) M
 		return NewErrorResultStream(io.EOF)
 	}
 	slot := multi[0].Slot()
-	repl := c.toReplica(multi[0])
+	crossSlot := false
 	for i := 1; i < len(multi); i++ {
 		if s := multi[i].Slot(); s != cmds.InitSlot {
 			if slot == cmds.InitSlot {
 				slot = s
 			} else if slot != s {
-				panic("DoMultiStream across multiple slots is not supported")
+				crossSlot = true
 			}
 		}
+	}
+	if crossSlot {
+		return c.multiSlotStream(ctx, multi)
+	}
+	repl := c.toReplica(multi[0])
+	for i := 1; i < len(multi); i++ {
 		repl = repl && c.toReplica(multi[i])
 	}
 	cc, err := c.pick(ctx, slot, repl)

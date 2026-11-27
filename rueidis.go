@@ -404,7 +404,9 @@ type Client interface {
 	// to read each command response from redis. After all responses are read, the underlying connection is then recycled.
 	// DoMultiStream should only be used when you want to stream redis responses directly to an io.Writer without additional allocation,
 	// otherwise, the normal DoMulti() should be used instead.
-	// DoMultiStream does not support multiple key slots when connecting to a redis cluster.
+	// When connecting to a redis cluster, commands spanning multiple key slots are read concurrently and merged into one stream.
+	// Responses from different slots may be interleaved and have no global ordering, but responses from the same slot keep the original command order.
+	// A failure in one slot does not discard responses from other slots.
 	DoMultiStream(ctx context.Context, multi ...Completed) MultiRedisResultStream
 
 	// Dedicated acquire a connection from the blocking connection pool, no one else can use the connection

@@ -1872,15 +1872,16 @@ func TestClusterClient(t *testing.T) {
 	})
 
 	t.Run("Delegate DoMultiStream Cross Slot + Init Slot", func(t *testing.T) {
-		defer func() {
-			if err := recover(); !strings.Contains(err.(string), "across multiple slots") {
-				t.Errorf("DoMulti should panic if Cross Slot + Init Slot")
-			}
-		}()
 		c1 := client.B().Get().Key("K1{a}").Build()
 		c2 := client.B().Get().Key("K1{b}").Build()
 		c3 := client.B().Info().Build()
-		client.DoMultiStream(context.Background(), c1, c2, c3)
+		s := client.DoMultiStream(context.Background(), c1, c2, c3)
+		for s.HasNext() {
+			_, _ = s.WriteTo(io.Discard)
+		}
+		if err := s.Error(); err == nil || (err.Error() != "K1{a}" && err.Error() != "K1{b}") {
+			t.Fatalf("unexpected response %v", err)
+		}
 	})
 
 	t.Run("Delegate DoMulti Multi Slot", func(t *testing.T) {
@@ -6318,11 +6319,11 @@ func TestGetClusterSlotsPreferShards(t *testing.T) {
 		wantCmd      string
 		wantShards   bool
 	}{
-		{version: 8, preferShards: false, wantCmd: "CLUSTER SHARDS", wantShards: true},  // >= 8 always shards
-		{version: 7, preferShards: false, wantCmd: "CLUSTER SLOTS", wantShards: false},  // default keeps 7.x on slots
-		{version: 7, preferShards: true, wantCmd: "CLUSTER SHARDS", wantShards: true},   // opt-in enables shards on 7
-		{version: 6, preferShards: true, wantCmd: "CLUSTER SLOTS", wantShards: false},   // floor: no shards below 7
-		{version: 5, preferShards: true, wantCmd: "CLUSTER SLOTS", wantShards: false},   // RESP2 fallback stays slots
+		{version: 8, preferShards: false, wantCmd: "CLUSTER SHARDS", wantShards: true}, // >= 8 always shards
+		{version: 7, preferShards: false, wantCmd: "CLUSTER SLOTS", wantShards: false}, // default keeps 7.x on slots
+		{version: 7, preferShards: true, wantCmd: "CLUSTER SHARDS", wantShards: true},  // opt-in enables shards on 7
+		{version: 6, preferShards: true, wantCmd: "CLUSTER SLOTS", wantShards: false},  // floor: no shards below 7
+		{version: 5, preferShards: true, wantCmd: "CLUSTER SLOTS", wantShards: false},  // RESP2 fallback stays slots
 	} {
 		t.Run(fmt.Sprintf("v%d_prefer%v", tc.version, tc.preferShards), func(t *testing.T) {
 			var got string

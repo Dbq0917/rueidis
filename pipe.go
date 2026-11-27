@@ -1354,16 +1354,23 @@ type RedisResultStream struct {
 	w *pipe
 	e error
 	n int
+	m *multiStream
 }
 
 // HasNext can be used in a for loop condition to check if a further WriteTo call is needed.
 func (s *RedisResultStream) HasNext() bool {
+	if s.m != nil {
+		return s.m.hasNext()
+	}
 	return s.n > 0 && s.e == nil
 }
 
 // Error returns the error happened when sending commands to redis or reading response from redis.
 // Usually a user is not required to use this function because the error is also reported by the WriteTo.
 func (s *RedisResultStream) Error() error {
+	if s.m != nil {
+		return s.m.error()
+	}
 	return s.e
 }
 
@@ -1371,6 +1378,9 @@ func (s *RedisResultStream) Error() error {
 // This function is not thread-safe and should be called sequentially to read multiple responses.
 // An io.EOF error will be reported if all responses are read.
 func (s *RedisResultStream) WriteTo(w io.Writer) (n int64, err error) {
+	if s.m != nil {
+		return s.m.writeTo(w)
+	}
 	if err = s.e; err == nil && s.n > 0 {
 		var clean bool
 		if n, err, clean = streamTo(s.w.r, w); !clean {
